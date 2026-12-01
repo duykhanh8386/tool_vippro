@@ -922,6 +922,7 @@ def create_add_audio_flow_page():
             duration=dur,
             overlay_png=overlay_png or None,
             loop_transition=run_config["loop_transition"],
+            **({"channel_name": run_config["channel_name"]} if run_config.get("channel_name") else {}),
         )
         if run_context is not None:
             run_context.keep_path(audio_out)
@@ -1602,6 +1603,7 @@ def create_add_audio_flow_page():
 
         run_config = {
             "channel_id": selected_channel["id"],
+            "channel_name": (channel_snapshot.name or "").strip(),
             "match_music_by_name": bool(options_state["match_music_by_name"]),
             "loop_transition": bool(options_state["loop_transition"]),
             "music_plan": music_plan,
@@ -1852,17 +1854,25 @@ def create_add_audio_flow_page():
                     return
                 ch = get_channels_info(cid)
                 png = (ch.overlay_png if ch else "") or ""
+                ch_name = ((ch.name if ch else "") or "").strip()
                 exists = bool(png) and Path(normalize_path(png)).is_file()
                 if exists:
                     icon, color, text = "check_circle", "text-ok", Path(png).name
                 elif png:
                     icon, color, text = "error", "text-bad", f"Không tồn tại: {Path(png).name}"
                 else:
-                    icon, color, text = "error", "text-bad", "Chưa có ảnh tên kênh"
+                    icon, color = "auto_awesome", "text-info"
+                    text = (
+                        f"Chữ lượn sóng: {ch_name} (10 phút/góc)"
+                        if ch_name
+                        else "Tự động: chữ tên kênh lượn sóng (10 phút/góc)"
+                    )
 
                 ui.icon(icon).classes(f"{color} shrink-0")
                 ui.label("Ảnh tên kênh:").classes("text-label-m text-subtitle shrink-0")
-                ui.label(text).classes(f"text-label-m font-medium {color} truncate max-w-[240px]").tooltip(png or "")
+                ui.label(text).classes(f"text-label-m font-medium {color} truncate max-w-[240px]").tooltip(
+                    png or "Chưa gán ảnh PNG — tự động chèn tên kênh màu trắng lượn sóng, đổi góc mỗi 10 phút."
+                )
                 ui.button("Chọn PNG", icon="upload_file", on_click=pick_overlay).props("dense outline size=sm")
                 if png:
                     ui.button(icon="close", on_click=clear_overlay).props("flat round dense size=sm color=grey").tooltip("Bỏ ảnh")

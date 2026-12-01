@@ -194,7 +194,7 @@ def _release_music_output_path(path: Path) -> None:
 
 async def _render_delete_back_output(
     item: dict, output_folder: str, music: Path, index: int, overlay_png: str | None,
-    *, loop_transition: bool = False,
+    *, loop_transition: bool = False, channel_name: str | None = None,
 ) -> None:
     """Mux the original, uninterrupted music; never create a 3s/7s track."""
     music_path = str(music)
@@ -221,6 +221,7 @@ async def _render_delete_back_output(
             duration=duration,
             overlay_png=overlay_png or None,
             loop_transition=loop_transition,
+            **({"channel_name": channel_name} if channel_name else {}),
         )
         item["render_audio_mode"] = ORIGINAL_AUDIO_RENDER_MODE
         if run_context is not None:
@@ -845,6 +846,7 @@ def create_delete_back_flow_page():
         await _render_delete_back_output(
             item, output_folder, music, index + 1, run_config["overlay_png"],
             loop_transition=run_config["loop_transition"],
+            **({"channel_name": run_config["watermark_channel_name"]} if run_config.get("watermark_channel_name") else {}),
         )
 
     async def step_upload(item, output_folder, musics, index, run_config):
@@ -1218,6 +1220,7 @@ def create_delete_back_flow_page():
         run_config = {
             "channel_id": selected_channel["id"],
             "channel_name": channel_snapshot.name or selected_channel["id"],
+            "watermark_channel_name": (channel_snapshot.name or "").strip(),
             "match_music_by_name": bool(options_state["match_music_by_name"]),
             "loop_transition": bool(options_state["loop_transition"]),
             "music_plan": music_plan,
@@ -1513,7 +1516,9 @@ def create_delete_back_flow_page():
                     ).classes("text-label-m text-faint italic")
                     return
 
+                ch = get_channels_info(cid)
                 png = channel_store.get_overlay_png(cid)
+                ch_name = ((ch.name if ch else "") or "").strip()
                 exists = Path(normalize_path(png)).is_file() if png else False
 
                 if exists:
@@ -1525,17 +1530,20 @@ def create_delete_back_flow_page():
                     color = "text-bad"
                     icon_name = "error"
                 else:
-                    icon_name, color, text = (
-                        "error",
-                        "text-bad",
-                        "Chưa có ảnh tên kênh",
+                    icon_name, color = "auto_awesome", "text-info"
+                    text = (
+                        f"Chữ lượn sóng: {ch_name} (10 phút/góc)"
+                        if ch_name
+                        else "Tự động: chữ tên kênh lượn sóng (10 phút/góc)"
                     )
 
                 ui.icon(icon_name).classes(f"{color} shrink-0")
                 ui.label("Ảnh tên kênh:").classes("text-label-m text-subtitle shrink-0")
                 ui.label(text).classes(
                     f"text-label-m font-medium {color} truncate max-w-[240px]"
-                ).tooltip(png)
+                ).tooltip(
+                    png or "Chưa gán ảnh PNG — tự động chèn tên kênh màu trắng lượn sóng, đổi góc mỗi 10 phút."
+                )
                 ui.button(
                     "Chọn PNG", icon="upload_file", on_click=pick_overlay
                 ).props("dense outline size=sm")

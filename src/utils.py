@@ -523,7 +523,7 @@ def build_intermittent_audio(music_file: str, audio_out: str, play_sec: float = 
 pass
 pass
 pass
-def mux_audio_into_video(video_file: str, audio_file: str, video_out: str, duration: float | None = None, video_bitrate: str | None = None, overlay_png: str | None = None, *, loop_transition: bool = False) -> None:
+def mux_audio_into_video(video_file: str, audio_file: str, video_out: str, duration: float | None = None, video_bitrate: str | None = None, overlay_png: str | None = None, *, loop_transition: bool = False, channel_name: str | None = None, corner_interval: float = 600.0) -> None:
     """
     Nén clip gốc 1 lần rồi loop cho bằng `duration` và ghép `audio_file`.
 
@@ -533,6 +533,8 @@ def mux_audio_into_video(video_file: str, audio_file: str, video_out: str, durat
     sau đó loop-copy nên file dài 2-3 tiếng vẫn nhỏ và tạo nhanh.
 
     Audio thay thế hoàn toàn tiếng gốc.
+    Nếu không có `overlay_png` hợp lệ nhưng có `channel_name`, tự chèn tên kênh
+    màu trắng lượn sóng, xoay góc mỗi 10 phút (trên trái → trên phải → dưới trái → dưới phải).
     Khi bật loop_transition, chỉ Cross Dissolve giữa các lần lặp;
     không fade đen ở đầu hoặc cuối video.
     """
@@ -540,12 +542,15 @@ def mux_audio_into_video(video_file: str, audio_file: str, video_out: str, durat
     if dur <= 0:
         raise RuntimeError(f"Could not determine target duration for {video_file}")
     use_overlay = bool(overlay_png and Path(normalize_path(overlay_png)).is_file())
+    watermark_text = " ".join(str(channel_name or "").split())
+    use_text_watermark = (not use_overlay) and bool(watermark_text)
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
         compressed_clip = tf.name
     run_context = current_run_context()
     if run_context is not None:
         run_context.register_cleanup_path(compressed_clip)
     transition_work = None
+    watermark_work = None
     try:
         def _compress_command(*, qsv: bool) -> list[str]:
             command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-i", video_file]
@@ -571,25 +576,135 @@ def mux_audio_into_video(video_file: str, audio_file: str, video_out: str, durat
             return command
 
         use_qsv = has_working_h264_qsv()
-        try:
-            run_owned_process(_compress_command(qsv=use_qsv), check=True)
-        except subprocess.CalledProcessError:
-            if not use_qsv:
-                raise
-            logger.warning("QSV encode failed for {}; retrying with CPU libx264", video_file)
-            run_owned_process(_compress_command(qsv=False), check=True)
-        video_input = ["-stream_loop", "-1", "-i", compressed_clip]
-        if loop_transition:
-            transition_work = tempfile.TemporaryDirectory(prefix="tuat-dissolve-")
-            playlist = create_dissolve_loop_playlist(
-                compressed_clip,
-                video_duration=get_video_duration(compressed_clip),
-                target_duration=dur,
-                work_dir=transition_work.name,
-                quality_args=_video_quality_args(qsv=False, video_bitrate=video_bitrate),
+        if not use_text_watermark:
+            try:
+                run_owned_process(_compress_command(qsv=use_qsv), check=True)
+            except subprocess.CalledProcessError:
+                if not use_qsv:
+                    raise
+                logger.warning("QSV encode failed for {}; retrying with CPU libx264", video_file)
+                run_owned_process(_compress_command(qsv=False), check=True)
+            video_input = ["-stream_loop", "-1", "-i", compressed_clip]
+            if loop_transition:
+                transition_work = tempfile.TemporaryDirectory(prefix="tuat-dissolve-")
+                playlist = create_dissolve_loop_playlist(
+                    compressed_clip,
+                    video_duration=get_video_duration(compressed_clip),
+                    target_duration=dur,
+                    work_dir=transition_work.name,
+                    quality_args=_video_quality_args(qsv=False, video_bitrate=video_bitrate),
+                )
+                if playlist is not None:
+                    video_input = ["-f", "concat", "-safe", "0", "-i", str(playlist)]
+        else:
+            from src.channel_watermark import (
+                probe_video_geometry,
+                render_corner_clips,
+                render_dynamic_corner_clip,
+                write_corner_rotation_playlist,
             )
-            if playlist is not None:
-                video_input = ["-f", "concat", "-safe", "0", "-i", str(playlist)]
+
+            watermark_work = tempfile.TemporaryDirectory(prefix="tuat-watermark-")
+            interval = max(1.0, float(corner_interval))
+            w, h, fps, clip_dur = probe_video_geometry(video_file)
+            needed_corners = list(range(min(4, max(1, math.ceil(dur / interval)))))
+            q_args = _video_quality_args(qsv=False, video_bitrate=video_bitrate)
+            video_input = None
+
+            if loop_transition and dur > clip_dur:
+                try:
+                    run_owned_process(_compress_command(qsv=use_qsv), check=True)
+                except subprocess.CalledProcessError:
+                    if not use_qsv:
+                        raise
+                    logger.warning("QSV encode failed for {}; retrying with CPU libx264", video_file)
+                    run_owned_process(_compress_command(qsv=False), check=True)
+                transition_work = tempfile.TemporaryDirectory(prefix="tuat-dissolve-")
+                playlist = create_dissolve_loop_playlist(
+                    compressed_clip,
+                    video_duration=get_video_duration(compressed_clip),
+                    target_duration=dur,
+                    work_dir=transition_work.name,
+                    quality_args=q_args,
+                )
+                if playlist is not None:
+                    first_src = Path(transition_work.name) / "first.mp4"
+                    repeat_src = Path(transition_work.name) / "repeat.mp4"
+                    fw, fh, ffps, first_dur = probe_video_geometry(str(first_src))
+                    rw, rh, rfps, repeat_dur = probe_video_geometry(str(repeat_src))
+                    first_clips = render_corner_clips(
+                        str(first_src),
+                        channel_name=watermark_text,
+                        corners=[0],
+                        work_dir=watermark_work.name,
+                        output_prefix="first_corner",
+                        quality_args=q_args,
+                        use_qsv=use_qsv,
+                        width=fw,
+                        height=fh,
+                        frame_rate=ffps,
+                        clip_duration=first_dur,
+                    )
+                    repeat_clips = render_corner_clips(
+                        str(repeat_src),
+                        channel_name=watermark_text,
+                        corners=needed_corners,
+                        work_dir=watermark_work.name,
+                        output_prefix="repeat_corner",
+                        quality_args=q_args,
+                        use_qsv=use_qsv,
+                        width=rw,
+                        height=rh,
+                        frame_rate=rfps,
+                        clip_duration=repeat_dur,
+                    )
+                    wm_playlist = write_corner_rotation_playlist(
+                        work_dir=watermark_work.name,
+                        target_duration=dur,
+                        corner_interval=interval,
+                        repeat_clips=repeat_clips,
+                        repeat_duration=repeat_dur,
+                        first_clip=first_clips[0],
+                        first_duration=first_dur,
+                    )
+                    video_input = ["-f", "concat", "-safe", "0", "-i", str(wm_playlist)]
+
+            if video_input is None:
+                if clip_dur > 0 and clip_dur < interval:
+                    corner_clips = render_corner_clips(
+                        video_file,
+                        channel_name=watermark_text,
+                        corners=needed_corners,
+                        work_dir=watermark_work.name,
+                        output_prefix="corner",
+                        quality_args=q_args,
+                        use_qsv=use_qsv,
+                        width=w,
+                        height=h,
+                        frame_rate=fps,
+                        clip_duration=clip_dur,
+                    )
+                    actual_dur = get_video_duration(str(corner_clips[needed_corners[0]])) or clip_dur
+                    wm_playlist = write_corner_rotation_playlist(
+                        work_dir=watermark_work.name,
+                        target_duration=dur,
+                        corner_interval=interval,
+                        repeat_clips=corner_clips,
+                        repeat_duration=actual_dur,
+                    )
+                    video_input = ["-f", "concat", "-safe", "0", "-i", str(wm_playlist)]
+                else:
+                    render_dynamic_corner_clip(
+                        video_file,
+                        channel_name=watermark_text,
+                        output_file=compressed_clip,
+                        work_dir=watermark_work.name,
+                        corner_interval=interval,
+                        quality_args=q_args,
+                        use_qsv=use_qsv,
+                    )
+                    video_input = ["-stream_loop", "-1", "-i", compressed_clip]
+
         base_cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", *video_input,
             "-i", audio_file, "-map", "0:v:0", "-map", "1:a:0", "-t", f"{dur:.6f}",
@@ -614,6 +729,11 @@ def mux_audio_into_video(video_file: str, audio_file: str, video_out: str, durat
             check=True,
         )
     finally:
+        if watermark_work is not None:
+            try:
+                watermark_work.cleanup()
+            except OSError as exc:
+                logger.warning("Không xóa được thư mục watermark tạm: {}", exc)
         if transition_work is not None:
             try:
                 transition_work.cleanup()
