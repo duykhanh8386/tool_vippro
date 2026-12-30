@@ -8,21 +8,48 @@ from collections.abc import Iterable, Mapping
 
 
 STUDIO_ORIGIN = "https://studio.youtube.com"
+_SAPISID_COOKIE_PRIORITY = (
+    ("SAPISID", 30),
+    ("__Secure-3PAPISID", 20),
+    ("__Secure-1PAPISID", 10),
+)
 
 
 class MissingSapisidCookieError(RuntimeError):
     """Raised when stored channel cookies cannot authenticate Studio calls."""
 
 
+def _is_youtube_cookie_domain(domain: str) -> bool:
+    clean = str(domain or "").strip().lstrip(".").casefold()
+    if not clean:
+        return True
+    return clean == "youtube.com" or clean.endswith(".youtube.com")
+
+
 def _sapisid_cookie_value(cookies: Iterable[Mapping] | None) -> str:
+    name_priority = dict(_SAPISID_COOKIE_PRIORITY)
+    best_value = ""
+    best_priority = -1
     for cookie in cookies or ():
         if not isinstance(cookie, Mapping):
             continue
-        if str(cookie.get("name") or "") != "SAPISID":
+        name = str(cookie.get("name") or "")
+        base_priority = name_priority.get(name)
+        if base_priority is None:
+            continue
+        domain = str(cookie.get("domain") or "").strip().lstrip(".").casefold()
+        if not _is_youtube_cookie_domain(domain):
             continue
         value = str(cookie.get("value") or "")
-        if value:
-            return value
+        if not value:
+            continue
+        domain_bonus = 2 if domain == "studio.youtube.com" else 1
+        priority = base_priority + domain_bonus
+        if priority >= best_priority:
+            best_priority = priority
+            best_value = value
+    if best_value:
+        return best_value
     raise MissingSapisidCookieError(
         "Phiên đăng nhập không có cookie SAPISID; hãy đăng nhập và load lại kênh."
     )

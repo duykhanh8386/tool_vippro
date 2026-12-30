@@ -26,11 +26,17 @@ from selenium.common.exceptions import (
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
-from src.cookie_utils import inject_cookies_via_cdp
+from src.cookie_utils import (
+    capture_driver_cookies_for_storage,
+    inject_cookies_via_cdp,
+    studio_english_cookies,
+    sync_session_cookies,
+)
 from src.paths import get_data_dir
 from src.publishing_thumbnails import ThumbnailReadback
 from src.task_runtime import TaskStopped, check_stopped, run_owned_process, unregister_driver, wait_interruptibly
-from src.utils import create_driver, get_channels_info
+from src.utils import create_driver, get_channels_info, get_session_token_from_performance_log
+from src.youtube_auth import generate_sapisidhash
 from src.video_publishing import (
     REFERENCE_SELECTION_VERSION, parse_chatgpt_cookies, positive_seconds,
     reference_search_query, reference_video_id,
@@ -71,6 +77,70 @@ def close_driver(driver):
             pass
         finally:
             unregister_driver(driver)
+
+
+def persist_studio_browser_auth(
+    driver,
+    channel_id: str,
+    existing_cookies: list | None = None,
+    *,
+    live_session_token: str = "",
+) -> bool:
+    """Persist rotated YouTube cookies (and optional live session token) from Studio Chrome."""
+    clean_channel_id = str(channel_id or "").strip()
+    if driver is None or not clean_channel_id:
+        return False
+    try:
+        current_url = str(getattr(driver, "current_url", "") or "")
+        if urlparse(current_url).hostname != "studio.youtube.com":
+            return False
+        from src.channel_store import channel_store
+
+        token = str(live_session_token or "").strip()
+        if not channel_store.is_initialized() and not token:
+            return False
+        merged = capture_driver_cookies_for_storage(driver, existing_cookies or [])
+        sapisidhash = generate_sapisidhash(merged)
+        updated = False
+        if channel_store.is_initialized() and channel_store.get_channel(clean_channel_id):
+            updated = channel_store.update_channel_cookies(
+                clean_channel_id, merged, sapisidhash=sapisidhash
+            )
+            if updated:
+                try:
+                    sync_session_cookies(channel_store, source_channel_id=clean_channel_id)
+                except Exception:
+                    pass
+        if not token and callable(getattr(driver, "get_log", None)):
+            token = get_session_token_from_performance_log(
+                driver, clean_channel_id, timeout=0.0
+            )
+        if token:
+            from types import SimpleNamespace
+            from src.module.base import IModule
+
+            channel_obj = get_channels_info(clean_channel_id) if channel_store.is_initialized() else None
+            if channel_obj is None:
+                channel_obj = SimpleNamespace(
+                    id=clean_channel_id,
+                    cookies=merged,
+                    challenge="",
+                    botguardResponse="",
+                    delegated_session_id="",
+                    role="",
+                    studio_context={},
+                    session_token="",
+                    session_token_updated_at=0,
+                )
+            else:
+                channel_obj.cookies = merged
+            IModule._store_session_token(channel_obj, token)
+            updated = True
+        return updated
+    except TaskStopped:
+        raise
+    except Exception:
+        return False
 
 
 def _new_driver(*, network_events=False, profile_dir=None):
@@ -971,10 +1041,12 @@ class StudioThumbnailBrowser:
             raise PublishingBrowserError("Chưa có phiên đăng nhập đúng kênh để chọn danh sách phát.")
         driver=_new_driver()
         try:
-            inject_cookies_via_cdp(driver,channel.cookies)
+            inject_cookies_via_cdp(driver, studio_english_cookies(channel.cookies))
             driver.get(f"https://studio.youtube.com/video/{video_id}/edit?hl=en")
             self._open_editor(driver,video_id)
-            return self._assign_playlist(driver,video_id)
+            result = self._assign_playlist(driver,video_id)
+            persist_studio_browser_auth(driver, channel_id, channel.cookies)
+            return result
         finally:
             close_driver(driver)
 
@@ -989,7 +1061,7 @@ class StudioThumbnailBrowser:
             return self.assign_first_playlist(channel_id,video_id) if ensure_playlist else None
         driver = _new_driver(network_events=True)
         try:
-            inject_cookies_via_cdp(driver, channel.cookies)
+            inject_cookies_via_cdp(driver, studio_english_cookies(channel.cookies))
             driver.get(f"https://studio.youtube.com/video/{video_id}/edit?hl=en")
             title = wait_for(lambda: driver.find_elements(By.CSS_SELECTOR, "ytcp-video-metadata-editor"),
                              timeout=90, message="Không mở được trang chỉnh sửa video trong Studio. Load lại phiên kênh.")
@@ -1111,6 +1183,8 @@ class StudioThumbnailBrowser:
                 raise PublishingBrowserError("Studio báo lỗi khi lưu thumbnail; chưa lên lịch video này.")
             on_saved()
             check_stopped()
-            return self._assign_playlist(driver,video_id) if ensure_playlist else None
+            result = self._assign_playlist(driver,video_id) if ensure_playlist else None
+            persist_studio_browser_auth(driver, channel_id, channel.cookies)
+            return result
         finally:
             close_driver(driver)

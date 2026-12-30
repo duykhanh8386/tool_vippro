@@ -25,7 +25,14 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from src.channel_store import channel_store
-from src.cookie_utils import normalize_cookies_for_storage
+from src.cookie_utils import (
+    capture_driver_cookies_for_storage,
+    is_device_bound,
+    normalize_cookies_for_storage,
+    sync_session_cookies,
+    youtube_cookie_header_string,
+)
+from src.session_keeper import session_keeper
 from src.module.base import IModule
 from src.utils import (
     create_driver,
@@ -173,8 +180,10 @@ class ChannelFetcher:
         exclude_channel_names: Iterable[str] | None = None,
     ):
         run_context = current_run_context()
+        if email:
+            session_keeper.release(email)
         try:
-            return self._run(
+            report = self._run(
                 email,
                 password,
                 on_authenticated=on_authenticated,
@@ -183,6 +192,29 @@ class ChannelFetcher:
                 include_channel_names=include_channel_names,
                 exclude_channel_names=exclude_channel_names,
             )
+            scanned_ids = [
+                str(ch.get("id") or "").strip()
+                for ch in (getattr(report, "channels", None) or [])
+                if isinstance(ch, dict) and str(ch.get("id") or "").strip()
+            ]
+            if scanned_ids and channel_store.is_initialized():
+                try:
+                    shared = sync_session_cookies(
+                        channel_store, source_channel_id=scanned_ids[-1]
+                    )
+                    if shared:
+                        logger.info(
+                            "Synced rotated cookies to {} sibling channel(s)", shared
+                        )
+                except Exception as exc:
+                    logger.debug("Could not sync sibling cookies after scan: {}", exc)
+            if (
+                self.driver is not None
+                and scanned_ids
+                and not (run_context is not None and run_context.stopped)
+            ):
+                self._keep_if_device_bound(email, scanned_ids)
+            return report
         except Exception as exc:
             if run_context is not None and run_context.stopped:
                 raise TaskStopped() from exc
@@ -201,6 +233,30 @@ class ChannelFetcher:
                     )
                 finally:
                     unregister_driver(driver)
+
+    def _keep_if_device_bound(self, email: str, channel_ids: list[str]) -> bool:
+        """Hand Chrome to SessionKeeper if Google still attached DBSC (*PSIDRTS)."""
+        if self.driver is None:
+            return False
+        try:
+            raw_cookies = normalize_cookies_for_storage(self.driver.get_cookies() or [])
+        except Exception as exc:
+            logger.debug("Could not inspect cookies for DBSC check: {}", exc)
+            return False
+        if not is_device_bound(raw_cookies):
+            return False
+        driver = self.driver
+        self.driver = None
+        unregister_driver(driver)
+        stored_cookies = capture_driver_cookies_for_storage(driver)
+        kept = session_keeper.adopt(email, driver, channel_ids, stored_cookies)
+        if kept:
+            logger.warning(
+                "Google attached device-bound session cookies for {}; "
+                "keeping offscreen Chrome alive to renew cookies.",
+                email,
+            )
+        return kept
 
     def _run(
         self,
@@ -1704,14 +1760,17 @@ class ChannelFetcher:
 
         # Analytics can rotate the cookies used by its attestation request.
         # Store the cookies from the same browser session as the captured proof.
-        cookies = normalize_cookies_for_storage(self.driver.get_cookies())
+        cookies = capture_driver_cookies_for_storage(self.driver)
         sapisidhash = generate_sapisidhash(cookies)
         url = f"https://studio.youtube.com/channel/{id}"
-        cookie_string = "; ".join(
-            [f"{cookie['name']}={cookie['value']}" for cookie in cookies]
+        cookie_string = youtube_cookie_header_string(cookies)
+        captured_ua = (
+            (studio_context.get("client") or {}).get("userAgent")
+            if isinstance(studio_context, dict)
+            else ""
         )
         header = {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "User-Agent": captured_ua or "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Cookie": cookie_string,
         }
         self._checkpoint()
